@@ -61,7 +61,7 @@ final class DiscordPresence: ObservableObject {
             s.title = t.title; s.artist = t.artist; s.album = t.album; s.duration = t.duration
             s.bundle = Bundle.main.bundleIdentifier ?? ""
             s.playing = sp.player.timeControlStatus == .playing
-            let e = sp.player.currentTime().seconds
+            let e = sp.position
             s.elapsed = e.isFinite ? e : 0
         }
         guard !s.title.isEmpty else { return nil }

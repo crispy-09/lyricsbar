@@ -82,6 +82,7 @@ struct GeneralPane: View {
                 Text("Fades between songs in Subsonic playlists played by LyricsBar. Albums usually flow from one track into the next, so by default they play without a fade. Other players use their own settings.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            StorageSection()
             Section("Lyrics gestures") {
                 Picker("Tap on lyrics", selection: $store.c.lyricTapAction) {
                     Text("Play / Pause").tag("pause"); Text("Show controls").tag("controls"); Text("Nothing").tag("none")

@@ -68,8 +68,7 @@ final class CoverCache {
         guard let id, let url = Subsonic.coverURL(id, size: size) else { return nil }
         let key = "\(id)@\(size)" as NSString
         if let i = cache.object(forKey: key) { return i }
-        var req = URLRequest(url: url); req.setValue(Subsonic.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (d, _) = try? await URLSession.shared.data(for: req), let img = NSImage(data: d) else { return nil }
+        guard let d = await CoverDisk.data(url), let img = NSImage(data: d) else { return nil }
         cache.setObject(img, forKey: key)
         return img
     }
@@ -168,10 +167,10 @@ final class NowPlayingModel: ObservableObject {
             if ownCover != t.cover {
                 ownCover = t.cover
                 if let u = t.cover {
-                    URLSession.shared.dataTask(with: u) { d, _, _ in
-                        let img = d.flatMap(NSImage.init(data:))
-                        DispatchQueue.main.async { if self.ownCover == u { self.art = img } }
-                    }.resume()
+                    Task {
+                        let img = await CoverDisk.data(u).flatMap(NSImage.init(data:))
+                        await MainActor.run { if self.ownCover == u { self.art = img } }
+                    }
                 } else { art = nil }
             }
             return
@@ -344,7 +343,11 @@ struct LikedView: View {
                         Text("PLAYLIST").font(.caption.bold()).foregroundStyle(.secondary)
                         Text("Liked Songs").font(.largeTitle.bold())
                         Text("\(liked.songs.count) songs · \(mmss(liked.songs.reduce(0) { $0 + $1.duration }))").foregroundStyle(.secondary)
-                        PlayButtons(songs: liked.songs).padding(.top, 6)
+                        HStack {
+                            PlayButtons(songs: liked.songs)
+                            DownloadButton(kind: "liked", key: "liked", name: "Liked Songs", songs: liked.songs)
+                        }
+                        .padding(.top, 6)
                     }
                 }
                 if let e = liked.error { Text(e).foregroundStyle(.red) }
@@ -408,6 +411,9 @@ struct SongRow: View {
                 Button { queueNext([song]) } label: { Image(systemName: "text.insert") }.help("Play Next")
                 Button { queueLater([song]) } label: { Image(systemName: "text.append") }.help("Add to Queue")
             }
+            if Offline.shared.has(song.id) {
+                Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(.tertiary).help("On this Mac")
+            }
             Text(mmss(song.duration)).foregroundStyle(.secondary).monospacedDigit()
         }
         .buttonStyle(.borderless)
@@ -450,6 +456,13 @@ struct AlbumCell: View {
             Button("Shuffle") { Task { if let s = await libraryTry("load that album", { try await Subsonic.albumDetail(album.id).1 }) { playSongs(s, shuffle: true) } } }
             Button("Play Next") { Task { if let s = await libraryTry("load that album", { try await Subsonic.albumDetail(album.id).1 }) { queueNext(s) } } }
             Button("Add to Queue") { Task { if let s = await libraryTry("load that album", { try await Subsonic.albumDetail(album.id).1 }) { queueLater(s) } } }
+            Divider()
+            if Offline.shared.status("album", album.id) == .none {
+                Button("Download") { Task { if let s = await libraryTry("load that album", { try await Subsonic.albumDetail(album.id).1 }) {
+                    Offline.shared.download(kind: "album", key: album.id, name: album.name, songs: s.map(\.id)) } } }
+            } else {
+                Button("Remove Download") { Offline.shared.remove(kind: "album", key: album.id) }
+            }
         }
     }
 }
@@ -509,7 +522,11 @@ struct AlbumDetail: View {
                         Text([album.year.map(String.init), "\(songs.count) songs",
                               mmss(songs.reduce(0) { $0 + $1.duration })].compactMap { $0 }.joined(separator: " · "))
                             .foregroundStyle(.secondary)
-                        PlayButtons(songs: songs).padding(.top, 6)
+                        HStack {
+                            PlayButtons(songs: songs)
+                            DownloadButton(kind: "album", key: album.id, name: album.name, songs: songs)
+                        }
+                        .padding(.top, 6)
                     }
                 }
                 SongList(songs: songs, showAlbum: false)
@@ -577,6 +594,7 @@ struct ArtistDetail: View {
 
 struct PlaylistsView: View {
     @StateObject var m = SubsonicManager()
+    @ObservedObject var off = Offline.shared
     @ObservedObject var store = ConfigStore.shared
     @State private var nameDraft = ""
     @State private var showNew = false
@@ -612,6 +630,9 @@ struct PlaylistsView: View {
                             Image(systemName: "music.note.list").foregroundStyle(.secondary).frame(width: 24)
                             Text(p.name)
                             if store.isPinned("subsonic", p.id) { Image(systemName: "pin.fill").foregroundStyle(.orange).font(.caption) }
+                            if off.status("playlist", p.id) != .none {
+                                Image(systemName: "arrow.down.circle.fill").foregroundStyle(.secondary).font(.caption).help("Downloaded")
+                            }
                             Spacer()
                             Text("\(p.songCount) songs").foregroundStyle(.secondary)
                         }
@@ -619,6 +640,12 @@ struct PlaylistsView: View {
                     .contextMenu {
                         Button("Play") { Task { if let s = await libraryTry("load that playlist", { try await Subsonic.playlist(p.id).1 }) { playSongs(s) } } }
                         Button("Shuffle") { Task { if let s = await libraryTry("load that playlist", { try await Subsonic.playlist(p.id).1 }) { playSongs(s, shuffle: true) } } }
+                        if Offline.shared.status("playlist", p.id) == .none {
+                            Button("Download") { Task { if let s = await libraryTry("load that playlist", { try await Subsonic.playlist(p.id).1 }) {
+                                Offline.shared.download(kind: "playlist", key: p.id, name: p.name, songs: s.map(\.id)) } } }
+                        } else {
+                            Button("Remove Download") { Offline.shared.remove(kind: "playlist", key: p.id) }
+                        }
                         Divider()
                         Button(store.isPinned("subsonic", p.id) ? "Unpin from Touch Bar" : "Pin to Touch Bar") {
                             store.togglePin("subsonic", p.id, p.name)
@@ -678,6 +705,7 @@ struct PlaylistDetail: View {
                         Text("\(songs.count) songs · \(mmss(songs.reduce(0) { $0 + $1.duration }))").foregroundStyle(.secondary)
                         HStack {
                             PlayButtons(songs: songs)
+                            DownloadButton(kind: "playlist", key: playlist.id, name: playlist.name, songs: songs)
                             Button("Edit") { editing = true }
                             Button {
                                 store.togglePin("subsonic", playlist.id, playlist.name)
@@ -1032,9 +1060,7 @@ final class CoverThumbs {
             // the list shows 32 pt: ask the server for a small one instead of the 300 px used elsewhere
             var u = url
             if !plain, let small = URL(string: url.absoluteString.replacingOccurrences(of: "&size=300", with: "&size=96")) { u = small }
-            var req = URLRequest(url: u)
-            if !plain { req.setValue(Subsonic.userAgent, forHTTPHeaderField: "User-Agent") }
-            guard let (d, _) = try? await URLSession.shared.data(for: req) else { return nil }
+            guard let d = await CoverDisk.data(u, plain: plain) else { return nil }
             let cg = await Task.detached(priority: .utility) { Self.shrink(d) }.value
             return cg.map { NSImage(cgImage: $0, size: NSSize(width: 32, height: 32)) }
         }

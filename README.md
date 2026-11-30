@@ -27,6 +27,7 @@ LyricsBar takes over the Touch Bar's control strip area with:
 - **Media controls**: a scrubber, skip, like, shuffle/repeat, and a swipeable, reorderable Up Next queue.
 - **A playlist picker** for Subsonic, Spotify and Apple Music, with pinned playlists.
 - **A built-in Subsonic/Navidrome player** with crossfade, an editable queue that survives restarts, Liked Songs (stars), and scrobbling.
+- **Downloads and caching** for the built-in player. **Download** on a playlist, an album or Liked Songs keeps those songs on the Mac (they play without the server, and songs added later are fetched too). While a song plays, the next ones in the queue are saved ahead, so a slow connection doesn't interrupt them (General → Storage sets how much is kept, and lists and removes downloads). Album covers and the library lists are kept on disk as well.
 - **Discord Rich Presence** with customizable text ("Listening to …", your own templates, an optional lyric line). It works with the Discord app and Vesktop.
 - **A Library window** for Up Next, full lyrics, search, Liked Songs, albums, artists and playlists, with Settings in the same window.
 

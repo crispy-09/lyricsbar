@@ -60,6 +60,7 @@ struct Config: Codable, Equatable {
     var skipCrossfade = true          // also crossfade when skipping songs by hand
     var skipCrossfadeSeconds = 2.5
     var repeatMode = "off"            // "off" | "all" | "one"  (built-in player)
+    var songCacheMB = 2000            // songs fetched ahead of playback kept on disk (0 = don\u{2019}t fetch ahead)
     var resumeQueue = true            // reload the built-in player's queue (paused) after a restart
     var showAppleMusic = false
     var reportPlays = true            // scrobble LyricsBar's Subsonic plays to the server

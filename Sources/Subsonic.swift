@@ -114,7 +114,10 @@ enum Subsonic {
                      post: Bool = false) async throws -> [String: Any] {
         let post = post || params.count > 30       // long id lists (star, add to playlist, scrobble) don't fit a URL
         guard let u = url(endpoint, post ? [] : params, auth: a) else { throw SubsonicError(message: "Subsonic isn't set up") }
-        var req = URLRequest(url: u, timeoutInterval: 20)
+        // lists are kept on disk: when the server can't be reached, the last answer is used (Offline.swift)
+        let kept = a == nil && !post ? LibraryDisk.file(endpoint, params) : nil
+        let haveKept = kept.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        var req = URLRequest(url: u, timeoutInterval: haveKept && Date().timeIntervalSince(LibraryDisk.lastFailure) < 120 ? 4 : 20)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if post {
             let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
@@ -123,7 +126,15 @@ enum Subsonic {
             req.httpBody = params.map { "\($0.0.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")=\($0.1.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
                 .joined(separator: "&").data(using: .utf8)
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let data: Data, resp: URLResponse
+        do { (data, resp) = try await URLSession.shared.data(for: req) } catch let e as URLError {
+            if e.code == .cancelled { throw e }
+            LibraryDisk.lastFailure = Date()
+            guard let kept, let d = FileManager.default.contents(atPath: kept),
+                  let root = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let r = root["subsonic-response"] as? [String: Any] else { throw e }
+            return r
+        }
         if let h = resp as? HTTPURLResponse, h.statusCode != 200 {
             throw SubsonicError(message: "Server answered HTTP \(h.statusCode)")
         }
@@ -133,6 +144,7 @@ enum Subsonic {
             let e = r["error"] as? [String: Any]
             throw SubsonicError(message: e?["message"] as? String ?? "Subsonic error", code: (e?["code"] as? NSNumber)?.intValue)
         }
+        if let kept { LibraryDisk.write(data, kept) }
         return r
     }
 

@@ -37,6 +37,12 @@ Notes for coding agents (and humans) working on LyricsBar.
   - `library.py` uses AppleScript (volume, `next track`) only when the active device is this Mac's Spotify app (`_spotify_local`), never launching it; otherwise the Web API.
   - While the bar's Up Next shows Spotify, `followSpotifyQueue()` reloads it on song change and every 6 s.
   - `QueueStrip.onClear`: swiping right at the start of the list reveals a red Clear pill.
+- `Sources/Offline.swift`: everything kept on disk, all under `~/.touchbar-lyrics`. Files are named by an MD5 of the item's id; URLs (which carry the login) are never stored.
+  - `CoverDisk` (`covers/`): `data(url)` is the one way to load a Subsonic cover (the Library's `CoverCache` and `CoverThumbs`, `StreamPlayer.trackChanged`, `NowPlayingModel`). Pruned at launch above 400 MB.
+  - `LibraryDisk` (`library/`): `Subsonic.call` writes the raw answer of the list endpoints (`LibraryDisk.endpoints`) and returns the kept one when the request fails with a `URLError`. After a failure the next such calls wait 4 s instead of 20.
+  - `Offline` (`songs/`, `index.json`): song files. Songs of a downloaded group (playlist, album, `liked`) are pinned; any other file was fetched ahead of playback and is pruned least-recently-played first above `songCacheMB`. Two downloads at a time; none is started while a playing stream isn't keeping up. Groups are re-read from the server 60 s after launch and every 6 h (`sync`), and whenever the Library shows one (`DownloadButton`).
+  - `StreamPlayer.source(_:)` picks the file over the stream. `ensurePreload()` asks for the next song's file (`want`) and, while more than 30 s plus the crossfade remain, waits for it instead of opening a stream; once the next song is on disk it asks for the one after. A file that fails to play is discarded.
+  - `PlayLog` writes stalls, recoveries and failed items to `playback.log` (song names only).
 - `Sources/SeekTest.swift`: the `seektest` debug hook (see below).
 - `Sources/Visualizer.swift`: `AudioTap` (FFT into band levels) and `VisualizerView`. The audio source is:
   - LyricsBar's own player: `MTAudioProcessingTap` on each `AVPlayerItem`
@@ -86,6 +92,7 @@ The app has debug hooks: write a command to `~/.touchbar-lyrics/debug.cmd`, then
 | `library <Section>` | Open a Library section (`Up Next`, `Lyrics`, `Search`, `Liked Songs`, `Albums`, `Artists`, `Playlists`, `Spotify`) |
 | `settings <Section>` | Open a Settings section (`General`, `Appearance`, `Providers`, `Discord`). Playlists, including pins and editing, live in `library Playlists` |
 | `qstate` | Write the queue state |
+| `offline`, `offline test` / `offline untest` | Write what's on disk and being fetched (files, downloads, whether the current and next song are local). `test` downloads two songs further down the queue as a group named Test; `untest` removes it |
 | `skiptime`, `skiptime cold` | Skip to the next song and write how long its audio took to start; `cold` drops the preloaded song first, for comparison. **Changes playback**, so mute first |
 | `seektest` | Seek accuracy self-test for the current song (about a minute, muted, on a separate player): compares the audio after each seek with a straight decode of the same file and writes how far it is from the time the player reports. Runs once as LyricsBar plays it (`StreamPlayer.asset`) and once with a plain `AVURLAsset` |
 | `ppos` | Write the built-in player's real position, wall time and `timeControlStatus` (to check lyric timing against `clock.json`) |
