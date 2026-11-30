@@ -3518,7 +3518,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                                if c.hasPrefix("discordpreview") {
                                    let a = DiscordPresence.shared.activity(for: DiscordPresence.shared.snapshot(), cfg)
                                    let d = a.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: .sortedKeys) }
-                                   try? ((d.map { String(decoding: $0, as: UTF8.self) } ?? "nil") + "\nstatus: " + DiscordPresence.shared.status)
+                                   try? ((d.map { String(decoding: $0, as: UTF8.self) } ?? "nil") + "\nstatus: " + DiscordPresence.shared.status + "\n" + DiscordPresence.shared.pausedInfo)
                                        .write(toFile: home + "/debug.out", atomically: true, encoding: .utf8)
                                }
                                if c.hasPrefix("vizsrc") { try? AudioTap.shared.debugSource.write(toFile: home + "/debug.out", atomically: true, encoding: .utf8) }

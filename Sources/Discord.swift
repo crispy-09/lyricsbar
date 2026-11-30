@@ -21,6 +21,9 @@ final class DiscordPresence: ObservableObject {
     // main thread
     private var lastEval = Date.distantPast
     private var wasOn = false
+    private var pausedSince: Date?
+    /// For the debug hook: how long it has been paused, and whether that took the presence down.
+    var pausedInfo: String { pausedSince.map { "paused for \(Int(Date().timeIntervalSince($0))) s, taken down: \(cfg.discordPausedMinutes > 0 && Date().timeIntervalSince($0) > cfg.discordPausedMinutes * 60) (after \(cfg.discordPausedMinutes) min)" } ?? "not paused" }
     private var heard = ""                       // the browser item (bundle|title) last heard making sound
     private var art: [String: String] = [:]        // "artist|album" → artwork URL ("" = none found)
     private var artLoading = Set<String>()
@@ -179,7 +182,12 @@ final class DiscordPresence: ObservableObject {
         wasOn = true
         let snap = snapshot()
         if c.discordAlbumArt, let s = snap { lookUpArt(s) }
-        let act = activity(for: snap, c, now: now)
+        var act = activity(for: snap, c, now: now)
+        // "Paused" doesn't sit on the profile for hours: it's taken down a few minutes after the music stopped
+        if let s = snap, !s.playing {
+            if pausedSince == nil { pausedSince = now }
+            if let p = pausedSince, c.discordPausedMinutes > 0, now.timeIntervalSince(p) > c.discordPausedMinutes * 60 { act = nil }
+        } else { pausedSince = nil }
         // what counts as "changed": everything except the timestamps' drift (unless it moved by > 3 s, i.e. a seek)
         var keyObj = act ?? [:]
         if let ts = keyObj["timestamps"] as? [String: Int64] { keyObj["timestamps"] = (ts["start"] ?? 0) / 3000 }

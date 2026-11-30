@@ -87,6 +87,7 @@ struct Config: Codable, Equatable {
     var discordHover = "{album}"      // tooltip on the picture
     var discordTimestamps = true      // progress bar / time left
     var discordWhenPaused = "hide"    // "hide" | "show"
+    var discordPausedMinutes = 3.0    // "show": taken down after this long paused (0 = never)
     var discordPlayers = "noSpotify"  // "all" | "own" | "noSpotify" (Spotify already shows its own presence)
     var discordBrowsers = false       // also publish what plays in a web browser (any video or tab, not just music)
     var discordAlbumArt = false       // look up cover art on Apple's public iTunes Search

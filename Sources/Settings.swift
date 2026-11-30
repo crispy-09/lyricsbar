@@ -793,7 +793,15 @@ struct DiscordPane: View {
             Section("Details") {
                 Toggle("Show the progress bar", isOn: $store.c.discordTimestamps)
                 Picker("When paused", selection: $store.c.discordWhenPaused) {
-                    Text("Hide it").tag("hide"); Text("Show \"Paused\"").tag("show")
+                    Text("Show nothing").tag("hide"); Text("Show \"Paused\", then time out").tag("show")
+                }
+                if store.c.discordWhenPaused == "show" {
+                    Picker("Time out after", selection: $store.c.discordPausedMinutes) {
+                        ForEach([1.0, 2, 3, 5, 10, 15, 30, 60], id: \.self) { m in
+                            Text(m == 1 ? "1 minute" : m == 60 ? "1 hour" : "\(Int(m)) minutes").tag(m)
+                        }
+                        Text("Never").tag(0.0)
+                    }
                 }
                 Picker("Players", selection: $store.c.discordPlayers) {
                     Text("All except Spotify").tag("noSpotify"); Text("All players").tag("all")

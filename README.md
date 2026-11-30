@@ -166,7 +166,7 @@ You can customize:
 - what the member list shows
 - which players are shown. Spotify is skipped by default (it has its own presence), and so are web browsers, because a browser reports whatever tab is making sound; turn on "Include web browsers" if you want those (silent previews, like a video that plays while the mouse rests on its thumbnail, are still left out: a browser item only counts once the browser has made sound)
 - the progress bar
-- whether it hides or shows "Paused" when paused
+- whether it hides or shows "Paused" when paused (shown, it's taken down after a time you choose, 3 minutes by default, so it doesn't sit on your profile for hours)
 - which players count. Spotify is skipped by default because it already has its own presence.
 
 Album art is optional. Subsonic cover links contain your login and are never sent, so the cover is looked up on Apple's public iTunes Search instead, which sends only the artist and album name.
