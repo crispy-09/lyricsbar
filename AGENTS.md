@@ -48,7 +48,8 @@ Notes for coding agents (and humans) working on LyricsBar.
   - `PlayLog` writes stalls, recoveries and failed items to `playback.log` (song names only).
 - `Sources/SeekTest.swift`: the `seektest` debug hook (see below).
 - `Sources/Visualizer.swift`: `AudioTap` (FFT into band levels) and `VisualizerView`. The audio source is:
-  - LyricsBar's own player: `MTAudioProcessingTap` on each `AVPlayerItem`
+  - LyricsBar's own player: the song's file on this Mac, read a second time at the player's position (`analyzeFile`, clock from `StreamPlayer.noteTime`). A song that is only a stream gets an `MTAudioProcessingTap`, but never on Bluetooth
+  - **Don't put a tap on an item that plays to Bluetooth.** Measured on A2DP earbuds: with a tap, about one in six 2 s blocks came out mistimed and the sound stuttered, worse under load; a tap that did almost nothing was no better; without one, none. The measure is the `enqueueing #N ... actual host:` lines of the unified log (`/usr/bin/log`, since zsh has its own `log`): the host-time step between blocks should equal the media-time step
   - other apps: a Core Audio process tap on that app's processes
   - fallback: a whole-system tap
 - `scripts/lyricsd.py`: the lyrics daemon.
@@ -97,6 +98,8 @@ The app has debug hooks: write a command to `~/.touchbar-lyrics/debug.cmd`, then
 | `qstate` | Write the queue state |
 | `offline`, `offline test` / `offline untest` | Write what's on disk and being fetched (files, downloads, whether the current and next song are local). `test` downloads two songs further down the queue as a group named Test; `untest` removes it |
 | `offline stream` | Play everything from the server until the app restarts, as if no song were on disk (to test streaming) |
+| `offline hold` / `offline go` | Stop all downloads, and let them run again |
+| `viztap off` / `viztap on` | Songs loaded from now on get no visualizer tap, or get it again |
 | `qedit N` | N edits of Up Next, 0.5 s apart (remove the next song, move the fourth up), with how long each took. **Changes the queue**: use the test playlist |
 | `skiptime`, `skiptime cold` | Skip to the next song and write how long its audio took to start; `cold` drops the preloaded song first, for comparison. **Changes playback**, so mute first |
 | `seektest` | Seek accuracy self-test for the current song (about a minute, muted, on a separate player): compares the audio after each seek with a straight decode of the same file and writes how far it is from the time the player reports. Runs once as LyricsBar plays it (`StreamPlayer.asset`) and once with a plain `AVURLAsset` |

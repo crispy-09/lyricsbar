@@ -1,6 +1,8 @@
 // Audio visualizer: listens to the music at its source, runs an FFT and exposes smoothed band levels;
 // VisualizerView draws them as bars.
-//  • LyricsBar's own player: samples come straight from the stream (MTAudioProcessingTap) — no recording at all.
+//  • LyricsBar's own player: the song's file on this Mac is read a second time at the player's position. A song
+//    that only exists as a stream is tapped in the player (MTAudioProcessingTap), except on Bluetooth, where
+//    a tap makes the sound stutter. No recording either way.
 //  • Another app (Spotify, Music…): a Core Audio process tap on just that app's processes.
 //  • Only if the app's audio process can't be found: the whole system output, as before.
 import AppKit
@@ -54,10 +56,102 @@ final class AudioTap {
         }
     }
 
-    // own player: which AVPlayerItem's samples count (set on main, read on the audio thread)
-    private var ownItem: ObjectIdentifier?
-    private var ownFeeding = false            // mirrors running && source == .own, guarded by `lock` for the audio thread
-    func setOwnItem(_ it: AVPlayerItem?) { lock.lock(); ownItem = it.map(ObjectIdentifier.init); lock.unlock() }
+    // Own player. The tap's callback runs on the thread that feeds the player's sound, so it must never wait:
+    // it used to take a lock, allocate an array and queue a block for every chunk, and whenever the Mac was busy
+    // (switching Spaces) the sound arrived late and was dropped, which stuttered on Bluetooth earbuds.
+    // Now it only copies the samples into a fixed ring; `queue` reads the ring on a timer. Plain variables on
+    // purpose: one writer, and a reader that is a few samples behind only draws a slightly older picture.
+    private let ownCap = 1 << 15
+    private let ownRing: UnsafeMutablePointer<Float> = {
+        let p = UnsafeMutablePointer<Float>.allocate(capacity: 1 << 15); p.initialize(repeating: 0, count: 1 << 15); return p
+    }()
+    private var ownWritten = 0                // samples written so far (audio thread)
+    private var ownRate = 44100.0
+    private var ownKey = 0                    // the item whose samples count (0 = none)
+    private var ownFeeding = false            // running && source == .own
+    private var ownRead = 0
+    private var ownTimer: DispatchSourceTimer?
+    /// `file`: the song's file on this Mac, also when the player is still on the stream (the file arrived later).
+    func setOwnItem(_ it: AVPlayerItem?, file: URL?) {
+        ownKey = it.map { ObjectIdentifier($0).hashValue } ?? 0
+        guard file != ownFileURL else { return }
+        ownFileURL = file
+        queue.async {
+            self.fileURL = file; self.fileRetried = false; self.fileBuf = nil
+            self.fileReader = file.flatMap { try? AVAudioFile(forReading: $0) }
+            self.fileNext = -1; self.fileWin.removeAll()
+        }
+    }
+
+    // A song that plays from a file on this Mac is read a second time, here, at the position the player is at:
+    // nothing sits in the player's sound path. (A tap there, however little it did, made Bluetooth earbuds
+    // stutter: about one in six 2 s blocks of sound came out mistimed. Streams still use the tap, except on
+    // Bluetooth, where they get no visualizer until the file is here.)
+    private var ownFileURL: URL?                          // main thread
+    private var fileReader: AVAudioFile?                  // the rest: `queue` only
+    private var fileURL: URL?
+    private var fileRetried = false
+    private var fileBuf: AVAudioPCMBuffer?
+    private var fileNext: AVAudioFramePosition = -1
+    private var fileWin = [Float]()
+    private var clock: (pos: Double, at: Date, rate: Double) = (0, .distantPast, 0)      // guarded by `lock`
+    /// Where the player is (from StreamPlayer, whenever it learns its time); rate 0 = not playing.
+    /// AirPlay speakers play late without saying so: the same delay the lyrics use is taken off.
+    func setClock(pos: Double, rate: Double) {
+        let p = pos - AudioOutput.lyricDelay * rate
+        lock.lock(); clock = (p, Date(), rate); lock.unlock()
+    }
+
+    private func analyzeFile(_ f: AVAudioFile) {
+        lock.lock(); let c = clock; lock.unlock()
+        guard c.rate > 0 else { return }
+        let fmt = f.processingFormat, sr = fmt.sampleRate, hop = n / 2
+        let target = AVAudioFramePosition((c.pos + Date().timeIntervalSince(c.at) * c.rate) * sr)
+        if abs(sampleRate - sr) > 1 { sampleRate = sr; computeBandEdges() }
+        if bandEdges.isEmpty { computeBandEdges() }
+        // somewhere else than we were reading (start, seek): go there
+        if fileNext < 0 || abs(target - fileNext) > AVAudioFramePosition(sr / 4) {
+            fileNext = max(0, target - AVAudioFramePosition(n))
+            f.framePosition = min(fileNext, max(0, f.length - 1))
+            fileWin.removeAll(keepingCapacity: true)
+        }
+        if fileBuf == nil || fileBuf?.format != fmt { fileBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(hop)) }
+        guard let buf = fileBuf else { return }
+        var rounds = 0
+        while fileNext + AVAudioFramePosition(hop) <= target, fileNext + AVAudioFramePosition(hop) <= f.length, rounds < 6 {
+            rounds += 1
+            buf.frameLength = 0
+            guard (try? f.read(into: buf, frameCount: AVAudioFrameCount(hop))) != nil, buf.frameLength > 0,
+                  let ch = buf.floatChannelData else {
+                // once more from a fresh reader, then give up on this song
+                fileReader = fileRetried ? nil : fileURL.flatMap { try? AVAudioFile(forReading: $0) }
+                fileRetried = true; fileNext = -1
+                return
+            }
+            let got = Int(buf.frameLength), chans = Int(fmt.channelCount), k = 1 / Float(max(1, chans))
+            fileNext += AVAudioFramePosition(got)
+            framesSeen += got
+            for i in 0..<got {
+                var v: Float = 0
+                for cix in 0..<chans { v += ch[cix][i] }
+                fileWin.append(v * k)
+            }
+            if fileWin.count > n { fileWin.removeFirst(fileWin.count - n) }
+            if fileWin.count == n { analyze(fileWin) }
+        }
+    }
+
+    /// Is the Mac's sound going to a Bluetooth device?
+    static func outputIsBluetooth() -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                              mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dev = AudioObjectID(0); var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return false }
+        addr.mSelector = kAudioDevicePropertyTransportType
+        var t: UInt32 = 0; size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(dev, &addr, 0, nil, &size, &t) == noErr else { return false }
+        return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+    }
 
     func start(_ src: Source) {
         if running && src == source { return }
@@ -66,49 +160,63 @@ final class AudioTap {
         switch src {
         case .own:
             running = true                     // samples arrive via feedOwn()
-            lock.lock(); ownFeeding = true; lock.unlock()
+            ownFeeding = true
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now(), repeating: .milliseconds(20), leeway: .milliseconds(5))
+            t.setEventHandler { [weak self] in self?.analyzeOwn() }
+            t.resume()
+            ownTimer = t
         case .app(let bundle):
             do { try setupTap(bundle: bundle); running = true }
             catch { lastError = "\(error)"; teardown(); source = nil }
         }
     }
 
-    /// Samples from LyricsBar's own player (called on Core Audio's render thread).
-    func feedOwn(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int, rate: Double, item: ObjectIdentifier) {
-        guard frames > 0 else { return }
-        lock.lock(); let current = ownFeeding && ownItem == item; lock.unlock()
-        guard current else { return }
+    /// Samples from LyricsBar's own player (called on the thread that feeds its sound: no locks, no allocation).
+    func feedOwn(_ list: UnsafeMutablePointer<AudioBufferList>, frames: Int, rate: Double, item: Int) {
+        guard frames > 0, ownFeeding, ownKey == item else { return }
         let abl = UnsafeMutableAudioBufferListPointer(list)
-        var mono = [Float](repeating: 0, count: frames)
         var chans = 0
+        for b in abl where b.mData != nil { chans += max(1, Int(b.mNumberChannels)) }
+        guard chans > 0 else { return }
+        let k = 1 / Float(chans), mask = ownCap - 1, w = ownWritten
+        for i in 0..<frames { ownRing[(w + i) & mask] = 0 }
         for b in abl {
             guard let d = b.mData else { continue }
             let ch = max(1, Int(b.mNumberChannels))
             let f = d.assumingMemoryBound(to: Float.self)
             let n = min(frames, Int(b.mDataByteSize) / (4 * ch))
-            for i in 0..<n { for c in 0..<ch { mono[i] += f[i * ch + c] } }
-            chans += ch
-        }
-        guard chans > 0 else { return }
-        var k = 1 / Float(chans)
-        vDSP_vsmul(mono, 1, &k, &mono, 1, vDSP_Length(frames))
-        queue.async {
-            if abs(self.sampleRate - rate) > 1 { self.sampleRate = rate; self.computeBandEdges() }
-            if self.bandEdges.isEmpty { self.computeBandEdges() }
-            self.framesSeen += frames
-            self.ring.append(contentsOf: mono)
-            while self.ring.count >= self.n {
-                self.analyze(Array(self.ring[0..<self.n]))
-                self.ring.removeFirst(self.n / 2)
+            for i in 0..<n {
+                var v: Float = 0
+                for c in 0..<ch { v += f[i * ch + c] }
+                ownRing[(w + i) & mask] += v * k
             }
         }
+        ownRate = rate
+        ownWritten = w + frames
+    }
+    /// On `queue`, every 20 ms: the newest window of the ring, once half a window of new sound has arrived.
+    private func analyzeOwn() {
+        if let f = fileReader { analyzeFile(f); return }
+        let w = ownWritten
+        if abs(sampleRate - ownRate) > 1 { sampleRate = ownRate; computeBandEdges() }
+        if bandEdges.isEmpty { computeBandEdges() }
+        framesSeen = w
+        guard w - ownRead >= n / 2, w >= n else { return }
+        ownRead = w
+        var buf = [Float](repeating: 0, count: n)
+        let mask = ownCap - 1
+        for i in 0..<n { buf[i] = ownRing[(w - n + i) & mask] }
+        analyze(buf)
     }
 
     func stop() {
         guard running else { return }
         teardown()
         running = false; source = nil
-        lock.lock(); ownFeeding = false; lock.unlock()
+        ownFeeding = false
+        ownTimer?.cancel(); ownTimer = nil
+        queue.sync {}                          // a round that is still running finishes before anything is torn down
         lock.lock(); _levels = [Float](repeating: 0, count: AudioTap.bands); lock.unlock()
     }
 
@@ -384,14 +492,19 @@ func accentColor(of image: NSImage) -> NSColor? {
 // MARK: - Own-player tap (reads LyricsBar's decoded stream; nothing is recorded)
 
 private final class OwnTapInfo {
-    let item: ObjectIdentifier
+    let item: Int
     var rate: Double = 44100
-    init(_ i: ObjectIdentifier) { item = i }
+    init(_ i: Int) { item = i }
 }
 
 /// Attach to every item StreamPlayer creates; only the current one feeds the visualizer.
+/// Debug (`viztap off` / `viztap on`): songs loaded from now on get no tap (to tell whether it disturbs playback).
+nonisolated(unsafe) var visualizerTapOff = false
 func attachVisualizerTap(to item: AVPlayerItem) {
-    let id = ObjectIdentifier(item)
+    if visualizerTapOff { return }
+    // a file is read by the visualizer itself (AudioTap.analyzeFile); on Bluetooth a tap makes the sound stutter
+    if (item.asset as? AVURLAsset)?.url.isFileURL == true || AudioTap.outputIsBluetooth() { return }
+    let id = ObjectIdentifier(item).hashValue
     Task {
         guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else { return }
         let info = Unmanaged.passRetained(OwnTapInfo(id)).toOpaque()

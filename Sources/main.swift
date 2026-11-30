@@ -463,6 +463,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     private func noteTime(_ s: Double) {
         guard s.isFinite else { return }
         known = (max(0, s), Date()); clockRuns = cur.timeControlStatus == .playing
+        AudioTap.shared.setClock(pos: known.pos, rate: clockRuns ? Double(cur.rate) : 0)
     }
     var position: Double {
         guard clockRuns else { return known.pos }
@@ -581,6 +582,8 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// it reads a song from the network (the bar froze for as long, most often right after a queue edit changed
     /// the next song).
     private let routeQueue = DispatchQueue(label: "lyricsbar.route", qos: .utility)
+    /// Debug (`offline`): how often the two players reported different route objects, how often the route was set.
+    nonisolated(unsafe) static var routeStats = (differ: 0, sets: 0, ids: "")
     private var routeBusy = false
     private func shareRoute() {
         guard !routeBusy else { return }
@@ -591,7 +594,18 @@ final class StreamPlayer: NSObject, ObservableObject {
         routeQueue.async { [weak self] in
             if can {
                 let a = from.perform(get)?.takeUnretainedValue(), b = to.perform(get)?.takeUnretainedValue()
-                if a !== b { _ = to.perform(set, with: a) }
+                // compared by the route's ID: the two players hand out different objects for the same route, and
+                // setting it again every time made Bluetooth earbuds stutter
+                let idSel = NSSelectorFromString("ID")
+                func rid(_ o: AnyObject?) -> String? {
+                    guard let o, o.responds(to: idSel) else { return nil }
+                    return o.perform(idSel)?.takeUnretainedValue() as? String
+                }
+                let ia = rid(a), ib = rid(b)
+                let same = a === b || (ia != nil && ia == ib)
+                if a !== b { StreamPlayer.routeStats.differ += 1 }
+                if !same { StreamPlayer.routeStats.sets += 1; _ = to.perform(set, with: a) }
+                StreamPlayer.routeStats.ids = "\(ia ?? "-") / \(ib ?? "-")"
             }
             var l: [ObjectIdentifier: (end: Double, duration: Double)] = [:]
             for it in [from.currentItem, to.currentItem].compactMap({ $0 }) {
@@ -945,6 +959,16 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
     private func isLocal(_ it: AVPlayerItem?) -> Bool { ((it?.asset as? AVURLAsset)?.url.isFileURL) ?? false }
     var playingFromFile: Bool { isLocal(cur.currentItem) }
+    /// The current song's file on this Mac, also while the player is still on its stream (for the visualizer).
+    var currentFile: URL? {
+        if let u = (cur.currentItem?.asset as? AVURLAsset)?.url, u.isFileURL { return u }
+        return tracks.indices.contains(index) ? Offline.shared.localURL(tracks[index].id) : nil
+    }
+    /// The earbuds were connected after a stream was loaded with a tap: take the tap out (see Visualizer.swift).
+    func dropTapsOnBluetooth() {
+        guard pa.currentItem?.audioMix != nil || pb.currentItem?.audioMix != nil, AudioTap.outputIsBluetooth() else { return }
+        pa.currentItem?.audioMix = nil; pb.currentItem?.audioMix = nil
+    }
     /// How far the songs in the two players have loaded, read off the main thread (see `shareRoute`).
     private var loaded: [ObjectIdentifier: (end: Double, duration: Double)] = [:]
     private var netLevel = 0
@@ -3469,6 +3493,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                            (SIGTERM, { StreamPlayer.shared.save(); exit(0) }),
                            (SIGHUP, { [weak self] in
                                guard let self, let c = try? String(contentsOfFile: home + "/debug.cmd", encoding: .utf8) else { return }
+                               if c.hasPrefix("viztap") {
+                                   visualizerTapOff = c.contains("off")
+                                   try? "tap \(visualizerTapOff ? "off" : "on") for songs loaded from now on".write(toFile: home + "/debug.out", atomically: true, encoding: .utf8); return
+                               }
                                if c.hasPrefix("viz") {
                                    let t = AudioTap.shared
                                    let line = "running=\(t.running) err=\(t.debugError) frames=\(t.framesSeen) levels=\(t.levels.map { String(format: "%.2f", $0) }.joined(separator: " "))\n"
@@ -3512,9 +3540,11 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                                    let nxt = sp.tracks.indices.contains(sp.index + 1) ? sp.tracks[sp.index + 1].id : ""
                                    // "offline test" = download the 5th and 6th song from here as a group; "offline untest" removes it
                                    if c.contains("stream") { Offline.shared.debugStream = true }
+                                   if c.contains("hold") { Offline.shared.debugHold = true; Offline.shared.yield(2) }
+                                   if c.contains(" go") { Offline.shared.debugHold = false; Offline.shared.yield(sp.networkUse) }
                                    else if c.contains("untest") { Offline.shared.debugTest(nil) }
                                    else if c.contains("test") { Offline.shared.debugTest(sp.tracks.dropFirst(sp.index + 5).prefix(2).map(\.id)) }
-                                   try? "\(Offline.shared.debugState)\ncurrent on disk: \(Offline.shared.has(cur))  next on disk: \(Offline.shared.has(nxt))  playing from: \(sp.playingFromFile ? "file" : "stream")"
+                                   try? "\(Offline.shared.debugState)\nroute: differ=\(StreamPlayer.routeStats.differ) sets=\(StreamPlayer.routeStats.sets) ids=\(StreamPlayer.routeStats.ids)\ncurrent on disk: \(Offline.shared.has(cur))  next on disk: \(Offline.shared.has(nxt))  playing from: \(sp.playingFromFile ? "file" : "stream")"
                                        .write(toFile: home + "/debug.out", atomically: true, encoding: .utf8)
                                    return
                                }
@@ -4068,7 +4098,10 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         // listen at the source: LyricsBar's own stream, or just the app that's playing
         let own = ownPlayerInCharge()
         let src: AudioTap.Source = own ? .own : .app(systemState().bundle)
-        if own { tap.setOwnItem(StreamPlayer.shared.player.currentItem) }
+        if own {
+            tap.setOwnItem(StreamPlayer.shared.player.currentItem, file: StreamPlayer.shared.currentFile)
+            StreamPlayer.shared.dropTapsOnBluetooth()
+        }
         if want {
             vizIdleSince = nil
             if tap.running && tap.source != src { tap.start(src) }     // switch source without restarting the timer

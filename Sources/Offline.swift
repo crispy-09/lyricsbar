@@ -298,7 +298,10 @@ final class Offline: ObservableObject {
     /// main thread). `level` is `StreamPlayer.networkUse`: 0 = downloads may run, 1 = only the songs the player
     /// asked for, 2 = nothing. A download that has to stop carries on later from where it was.
     private var level = 0
+    /// Debug (`offline hold` / `offline go`): stop all downloads as if the player needed the whole connection.
+    var debugHold = false
     func yield(_ l: Int) {
+        let l = debugHold ? 2 : l
         guard l != level else { return }
         level = l
         for id in Array(running.keys) where !allowed(id) { hold(id) }
