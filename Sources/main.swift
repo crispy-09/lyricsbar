@@ -1678,6 +1678,7 @@ final class BarView: NSView {
     let vizBG = VisualizerView(style: .background)
     let vizCompact = VisualizerView(style: .compact)
     let progress = NSView()
+    let progressFill = CALayer()             // the line itself: a layer, so moving it doesn't cost a layout pass
     var accent: NSColor?
     var titleCardUntil = Date.distantPast
     var outroActive = false
@@ -1701,7 +1702,8 @@ final class BarView: NSView {
         fill(bg, in: self); fill(tint, in: self); fill(vizBG, in: self)
         addSubview(lyricArea)     // above the background, below every control added later
         progress.wantsLayer = true
-        progress.layer?.cornerRadius = 1
+        progressFill.cornerRadius = 1
+        progress.layer?.addSublayer(progressFill)
         addSubview(progress)
 
         // album art = media-controls toggle
@@ -1984,7 +1986,7 @@ final class BarView: NSView {
         lyricCenter.isActive = centered
         let c = cfg.visualizerColor == "album" ? (accent ?? .white) : .white
         vizBG.color = c; vizCompact.color = c
-        progress.layer?.backgroundColor = (accent ?? .white).withAlphaComponent(0.75).cgColor
+        progressFill.backgroundColor = (accent ?? .white).withAlphaComponent(0.75).cgColor
     }
 
     func updateProgress() {
@@ -1995,7 +1997,11 @@ final class BarView: NSView {
             NSAnimationContext.runAnimationGroup { $0.duration = 0.35; progress.animator().alphaValue = target }
         }
         let f = CGFloat(max(0, min(1, position / duration)))
-        progress.frame = NSRect(x: 0, y: 0, width: bounds.width * f, height: 2)
+        let full = NSRect(x: 0, y: 0, width: bounds.width, height: 2)
+        if progress.frame != full { progress.frame = full }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        progressFill.frame = CGRect(x: 0, y: 0, width: (bounds.width * f).rounded(), height: 2)
+        CATransaction.commit()
     }
 
     var lyricCentered: Bool { cfg.lyricAlignment == "center" && !forceLeft }

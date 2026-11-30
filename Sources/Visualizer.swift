@@ -445,12 +445,16 @@ final class VisualizerView: NSView {
             let lo = Int(pos), hi = min(levels.count - 1, lo + 1), t = Float(pos - Double(lo))
             current[i] = CGFloat(levels[lo] * (1 - t) + levels[hi] * t)
         }
-        needsLayout = true
-        layout()
+        // only the bars move: marking the view for layout made the Touch Bar measure the whole bar again, 30 times
+        // a second (about a tenth of a CPU core)
+        place()
     }
 
     override func layout() {
         super.layout()
+        place()
+    }
+    private func place() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let w = bounds.width, h = bounds.height
         switch style {
