@@ -93,20 +93,45 @@ final class QueueStrip: NSView {
         return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
 
+    /// Layers that have their picture (only those near the visible part).
+    private var drawn = Set<ObjectIdentifier>()
+    /// Give the pills on screen (plus a margin either side) their picture; take it back from ones far away.
+    private func draw() {
+        guard xs.count == pills.count, widths.count == pills.count, items.count == pills.count, bounds.width > 0 else { return }
+        let lo = offset - pull - 500, hi = offset - pull + bounds.width + 500
+        for i in pills.indices where xs[i] + widths[i] > lo && xs[i] < hi || i == lifted {
+            let l = pills[i]
+            if drawn.insert(ObjectIdentifier(l)).inserted { l.contents = render(items[i], width: widths[i]) }
+        }
+        guard drawn.count > 60 else { return }
+        for i in pills.indices where i != lifted && (xs[i] + widths[i] < lo - 1500 || xs[i] > hi + 1500) {
+            let l = pills[i]
+            if drawn.remove(ObjectIdentifier(l)) != nil { l.contents = nil }
+        }
+    }
+
+    /// Measured once per song text: a long queue is rebuilt on every song change and edit.
+    private var measured: [String: CGFloat] = [:]
     private func measure(_ e: Entry) -> CGFloat {
+        let k = e.title + "\n" + e.sub
+        if let w = measured[k] { return w }
         let w = max((e.title as NSString).size(withAttributes: [.font: font]).width,
                     (e.sub as NSString).size(withAttributes: [.font: subFont]).width)
-        return max(70, min(200, ceil(w) + 26))
+        let r = max(70, min(200, ceil(w) + 26))
+        if measured.count > 5000 { measured = [:] }
+        measured[k] = r
+        return r
     }
 
     private func rebuild() {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         pills.forEach { $0.removeFromSuperlayer() }
         widths = items.map(measure)
-        pills = zip(items, widths).map { e, w in
+        drawn = []
+        // empty layers only: `draw()` fills in the ones on screen (drawing every song of a long queue froze the bar)
+        pills = widths.map { w in
             let l = CALayer()
             l.contentsScale = scale
-            l.contents = render(e, width: w)
             l.bounds = CGRect(x: 0, y: 0, width: w, height: pillH)
             l.anchorPoint = .zero
             content.addSublayer(l)
@@ -168,6 +193,7 @@ final class QueueStrip: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         content.frame = CGRect(x: -offset + pull, y: 0, width: max(contentW, bounds.width), height: bounds.height)
         if let l = lifted { pills[l].position = CGPoint(x: fingerX - grabDX + offset - 3, y: (bounds.height - pillH) / 2 - 1) }
+        draw()
         CATransaction.commit()
     }
     override func layout() { super.layout(); place(animated: false) }
@@ -271,6 +297,7 @@ final class QueueStrip: NSView {
             onLift?(false)
             if trashIt {
                 p.removeFromSuperlayer()
+                drawn.remove(ObjectIdentifier(p))
                 pills.remove(at: l); widths.remove(at: l)
                 let gone = items.remove(at: l)
                 onRemove?(gone)

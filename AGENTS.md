@@ -9,9 +9,11 @@ Notes for coding agents (and humans) working on LyricsBar.
   - **`StreamPlayer`:** the built-in Subsonic player, with two AVPlayers for crossfade, a uid-based queue and `queue.json` persistence.
   - **Helpers:** transport routing (`transport()` / `ownPlayerInCharge()`), `LikedCache`, `ScrubBar` and the picker (`TBPicker`).
 - `Sources/TouchQueue.swift`: the layer-based Up Next strip (fling, hold-drag reorder, trash), plus `LyricTouchArea` and `SlideOverlay`.
+  - Long queues: every song has a layer, but only those near the visible part have a picture (`QueueStrip.draw()`, called on every offset change). Drawing all of them at once froze the bar with ~900 songs.
 - `Sources/Library.swift`: the main window, with SwiftUI `NavigationSplitView`.
   - The sidebar mixes library sections and Settings sections (`SidebarItem`).
   - `LibraryWindow.toggle(settings:)` backs the 📚 button and the hold on the album art.
+  - List covers go through `CoverThumbs` (`TrackCover`): keyed by cover id, so one download per album; 96 px from the server; three at a time, after a 120 ms wait that drops rows scrolled past. One full-size request per row starved the music stream on a long queue. Queue rows are `QueueRow` (equatable, so a player change doesn't redraw every row).
 - `Sources/Settings.swift`: the Settings panes (General, Appearance, Providers, Discord), plus `PlaylistEditor` (a sheet opened from Library → Playlists). `SettingsWindow` is now just a shim onto `LibraryWindow`.
 - `Sources/Config.swift`: `Config` (Codable) is stored in `~/.touchbar-lyrics/config.json`. `lyricsd.py` reads it too.
   - New fields need a default value; `Config.load()` merges the file over the defaults.

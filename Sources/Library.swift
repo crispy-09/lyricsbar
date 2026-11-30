@@ -812,13 +812,14 @@ struct QueueView: View {
             if np.bundle == "com.spotify.client" && !np.title.isEmpty && !sp.isPlaying {
                 SpotifyQueueList(np: np)
             } else if sp.active {
+                let upcoming = sp.upcoming          // one copy per redraw (it's built from the whole queue each time)
                 List {
                     Section("Now Playing") {
                         if sp.tracks.indices.contains(sp.index) { trackRow(sp.tracks[sp.index], playing: true) }
                     }
                     Section {
                         // act by song identity (uid), so a crossfade to the next song in between can't hit the wrong row
-                        ForEach(sp.upcoming, id: \.uid) { t in
+                        ForEach(upcoming, id: \.uid) { t in
                             trackRow(t, playing: false)
                                 .contentShape(Rectangle())
                                 .onTapGesture(count: 2) { sp.jump(uid: t.uid) }
@@ -828,22 +829,22 @@ struct QueueView: View {
                                 }
                         }
                         .onMove { from, to in
-                            var ids = sp.upcoming.map(\.uid)
+                            var ids = upcoming.map(\.uid)
                             ids.move(fromOffsets: from, toOffset: to)
                             sp.reorderUpcoming(ids)
                         }
                         .onDelete { offs in
-                            let ids = offs.compactMap { sp.upcoming.indices.contains($0) ? sp.upcoming[$0].uid : nil }
+                            let ids = offs.compactMap { upcoming.indices.contains($0) ? upcoming[$0].uid : nil }
                             ids.forEach { sp.remove(uid: $0) }
                         }
                     } header: {
                         HStack {
-                            Text("Up Next · \(sp.upcoming.count) songs")
+                            Text("Up Next · \(upcoming.count) songs")
                             Spacer()
-                            Button("Clear") { sp.clearUpcoming() }.buttonStyle(.borderless).disabled(sp.upcoming.isEmpty)
+                            Button("Clear") { sp.clearUpcoming() }.buttonStyle(.borderless).disabled(upcoming.isEmpty)
                         }
                     } footer: {
-                        Text("Drag to reorder · right-click to remove · double-click to play").font(.caption).foregroundStyle(.secondary)
+                        Text("Drag to reorder · ✕ to remove · double-click to play").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             } else if np.bundle == "com.spotify.client" && !np.title.isEmpty {
@@ -867,16 +868,11 @@ struct QueueView: View {
     }
 
     func trackRow(_ t: StreamTrack, playing: Bool) -> some View {
-        HStack(spacing: 12) {
-            TrackCover(url: t.cover)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(t.title).fontWeight(playing ? .semibold : .regular).lineLimit(1)
-                Text("\(t.artist) — \(t.album)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer()
-            if playing { Image(systemName: sp.isPlaying ? "speaker.wave.2.fill" : "pause.fill").foregroundStyle(.secondary) }
-            Text(mmss(Int(t.duration))).foregroundStyle(.secondary).monospacedDigit()
-        }
+        // equatable: a change in the player redraws only the rows whose content changed, not all of a long queue
+        QueueRow(uid: t.uid, title: t.title, sub: "\(t.artist) — \(t.album)", cover: t.cover, duration: t.duration,
+                 state: playing ? (sp.isPlaying ? 2 : 1) : 0,
+                 onRemove: playing ? nil : { sp.remove(uid: t.uid) })
+            .equatable()
     }
 
     func loadExternal() async {
@@ -890,7 +886,7 @@ struct QueueView: View {
     }
 }
 
-/// Spotify's Up Next, laid out like our own queue: drag to reorder, right-click to remove, double-click to play.
+/// Spotify's Up Next, laid out like our own queue: drag to reorder, ✕ to remove, double-click to play.
 struct SpotifyQueueList: View {
     @ObservedObject var np: NowPlayingModel
     @ObservedObject var q = SpotifyQueue.shared
@@ -923,6 +919,7 @@ struct SpotifyQueueList: View {
                         }
                         Spacer()
                         Text(mmss(Int(t.duration))).foregroundStyle(.secondary).monospacedDigit()
+                        RemoveButton { q.remove(id: t.id, report) }
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) { q.jump(id: t.id, report) }
@@ -954,7 +951,7 @@ struct SpotifyQueueList: View {
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Drag to reorder · right-click to remove · double-click to play").font(.caption).foregroundStyle(.secondary)
+                    Text("Drag to reorder · ✕ to remove · double-click to play").font(.caption).foregroundStyle(.secondary)
                     Text("Spotify can't edit its queue directly, so while a song plays your edits are saved when it ends: Spotify is muted for a moment, the old queue is skipped through, and your edited list starts. While paused, edits are saved straight away and the song stays where it was. Shuffle turns off, and the original playlist doesn't continue afterwards (needs Premium).")
                         .font(.caption).foregroundStyle(.tertiary)
                     if let note { Text(note).font(.caption).foregroundStyle(.orange) }
@@ -966,6 +963,103 @@ struct SpotifyQueueList: View {
     func report(_ err: String?) { note = err }
 }
 
+/// The ✕ at the right end of a queue row.
+struct RemoveButton: View {
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+            .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove from Queue")
+    }
+}
+
+/// One song of our own queue. `state`: 0 = waiting, 1 = current and paused, 2 = current and playing.
+struct QueueRow: View, Equatable {
+    let uid: UUID
+    let title, sub: String
+    let cover: URL?
+    let duration: Double
+    let state: Int
+    var onRemove: (() -> Void)?
+    static func == (a: QueueRow, b: QueueRow) -> Bool { a.uid == b.uid && a.state == b.state && a.cover == b.cover }
+    var body: some View {
+        HStack(spacing: 12) {
+            TrackCover(url: cover)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).fontWeight(state > 0 ? .semibold : .regular).lineLimit(1)
+                Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer()
+            if state > 0 { Image(systemName: state == 2 ? "speaker.wave.2.fill" : "pause.fill").foregroundStyle(.secondary) }
+            Text(mmss(Int(duration))).foregroundStyle(.secondary).monospacedDigit()
+            if let onRemove { RemoveButton(action: onRemove) }
+        }
+    }
+}
+
+/// Small covers for long lists. One download per album instead of one per row, a few at a time (a burst of
+/// cover requests while scrolling took the connection the music stream needs), shrunk off the main thread, kept in memory.
+final class CoverThumbs {
+    static let shared = CoverThumbs()
+    private let cache = NSCache<NSString, NSImage>()
+    private var inflight: [String: Task<NSImage?, Never>] = [:]
+    private var free = 3
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    init() { cache.countLimit = 600 }
+
+    /// Same album = same key, whatever the login parameters in the URL are.
+    private static func key(_ url: URL, _ plain: Bool) -> String {
+        if !plain, let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value {
+            return "subsonic|" + id
+        }
+        return url.absoluteString
+    }
+    func cached(_ url: URL?, plain: Bool) -> NSImage? {
+        guard let url else { return nil }
+        return cache.object(forKey: Self.key(url, plain) as NSString)
+    }
+
+    @MainActor func load(_ url: URL, plain: Bool) async -> NSImage? {
+        let k = Self.key(url, plain)
+        if let i = cache.object(forKey: k as NSString) { return i }
+        // rows flying past while scrolling are gone again before this: nothing is fetched for them
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        if Task.isCancelled { return nil }
+        if let i = cache.object(forKey: k as NSString) { return i }
+        if let t = inflight[k] { return await t.value }
+        let t = Task<NSImage?, Never> { @MainActor in
+            await self.acquire()
+            defer { self.release() }
+            // the list shows 32 pt: ask the server for a small one instead of the 300 px used elsewhere
+            var u = url
+            if !plain, let small = URL(string: url.absoluteString.replacingOccurrences(of: "&size=300", with: "&size=96")) { u = small }
+            var req = URLRequest(url: u)
+            if !plain { req.setValue(Subsonic.userAgent, forHTTPHeaderField: "User-Agent") }
+            guard let (d, _) = try? await URLSession.shared.data(for: req) else { return nil }
+            let cg = await Task.detached(priority: .utility) { Self.shrink(d) }.value
+            return cg.map { NSImage(cgImage: $0, size: NSSize(width: 32, height: 32)) }
+        }
+        inflight[k] = t
+        let img = await t.value
+        inflight[k] = nil
+        if let img { cache.setObject(img, forKey: k as NSString) }
+        return img
+    }
+    private static func shrink(_ d: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(d as CFData, nil) else { return nil }
+        let o: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 96,
+                                  kCGImageSourceCreateThumbnailWithTransform: true]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, o as CFDictionary)
+    }
+    @MainActor private func acquire() async {
+        if free > 0 { free -= 1; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    /// The row asked for last is the one on screen now: it goes first.
+    @MainActor private func release() {
+        if let w = waiters.popLast() { w.resume() } else { free += 1 }
+    }
+}
+
 struct TrackCover: View {
     let url: URL?
     var image: NSImage? = nil              // already loaded (Now Playing)
@@ -974,14 +1068,14 @@ struct TrackCover: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 4).fill(.quaternary)
-            if let i = image ?? img { Image(nsImage: i).resizable().aspectRatio(contentMode: .fill) }
+            if let i = image ?? img ?? CoverThumbs.shared.cached(url, plain: plain) {
+                Image(nsImage: i).resizable().aspectRatio(contentMode: .fill)
+            }
         }
         .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 4))
         .task(id: url) {
-            guard let url else { return }
-            var req = URLRequest(url: url)
-            if !plain { req.setValue(Subsonic.userAgent, forHTTPHeaderField: "User-Agent") }
-            if let (d, _) = try? await URLSession.shared.data(for: req) { img = NSImage(data: d) }
+            guard let url, image == nil else { return }
+            img = await CoverThumbs.shared.load(url, plain: plain)
         }
     }
 }
