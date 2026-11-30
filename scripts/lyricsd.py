@@ -135,12 +135,19 @@ def captions_for(p):
     if time.time() < _yt["wait_until"]:
         return None                              # YouTube said no a moment ago: later
     try:
-        found = _ytdlp(["--flat-playlist", "ytsearch5:" + (p["track"] + " " + p.get("artist", "")).strip()])
-        if found is None:
-            return None if _ytdlp_path() else []     # not installed: no captions; installed but failed: ask again
         norm = lambda s: re.sub(r"\W+", "", (s or "").lower())
-        vid = next((e["id"] for e in found.get("entries") or []
-                    if e.get("id") and norm(e.get("title")) == norm(p["track"]) and abs((e.get("duration") or 0) - dur) <= 2), None)
+        # an emoji or other symbol in the title makes YouTube's search miss the video: search for the words only,
+        # with the channel first and without it if that finds nothing
+        words = " ".join(re.sub(r"[^\w\s'’-]", " ", p["track"]).split()) or p["track"]
+        vid = None
+        for q in dict.fromkeys(((words + " " + p.get("artist", "")).strip(), words)):
+            found = _ytdlp(["--flat-playlist", "ytsearch5:" + q])
+            if found is None:
+                return None if _ytdlp_path() else []     # not installed: no captions; installed but failed: ask again
+            vid = next((e["id"] for e in found.get("entries") or []
+                        if e.get("id") and norm(e.get("title")) == norm(p["track"]) and abs((e.get("duration") or 0) - dur) <= 2), None)
+            if vid:
+                break
         if not vid:
             return []
         info = _ytdlp(["--skip-download", "--ignore-no-formats-error", "https://www.youtube.com/watch?v=" + vid])
@@ -174,8 +181,9 @@ def lyrics_for(p):
     try:
         with open(path) as f:
             cached = [tuple(x) for x in json.load(f)]
-        # "no lyrics" is only remembered for a week: they may have been added since
-        if cached or time.time() - os.stat(path).st_mtime < 7 * 86400:
+        # "no lyrics" is only remembered for a week: they may have been added since. For a video it's three hours:
+        # a new upload gets its automatic captions, and turns up in the search, some time after it goes online
+        if cached or time.time() - os.stat(path).st_mtime < (3 * 3600 if captions else 7 * 86400):
             return cached
     except FileNotFoundError:
         pass
@@ -562,6 +570,7 @@ def main():
     cur_key, lines, last_written, polled_at, as_state = None, None, None, 0, None
     looking, tries, retry_at = False, 0, 0.0
     seek_seen, had_words = None, True
+    looked_dur = 0                               # the length the last lookup had to go by
     while True:
         try:
             seek_seen = _apply_seek(seek_seen)
@@ -580,8 +589,14 @@ def main():
                         _found.clear()
                     last_written = f"♪ {state['track']} — {state['artist']}"
                     write(last_written, clip=False)
+                # a video whose length the browser reported only later: nothing could be matched without it, so
+                # look again now that it's here
+                if lines == [] and looked_dur <= 0 and (state.get("duration") or 0) > 0 \
+                        and _is_browser(state.get("bundle", "")) and setting("videoCaptions", False):
+                    lines, tries, retry_at = None, 0, 0.0
                 if lines is None and not looking and time.time() >= retry_at:
                     looking = True
+                    looked_dur = state.get("duration") or 0
                     threading.Thread(target=_lookup, args=(k, dict(state, tries=tries)), daemon=True).start()
                 if looking:
                     with _lock:
