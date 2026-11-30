@@ -42,6 +42,9 @@ Notes for coding agents (and humans) working on LyricsBar.
   - `LibraryDisk` (`library/`): `Subsonic.call` writes the raw answer of the list endpoints (`LibraryDisk.endpoints`) and returns the kept one when the request fails with a `URLError`. After a failure the next such calls wait 4 s instead of 20.
   - `Offline` (`songs/`, `index.json`): song files. Songs of a downloaded group (playlist, album, `liked`) are pinned; any other file was fetched ahead of playback and is pruned least-recently-played first above `songCacheMB`. Two downloads at a time; none is started while a playing stream isn't keeping up. Groups are re-read from the server 60 s after launch and every 6 h (`sync`), and whenever the Library shows one (`DownloadButton`).
   - `StreamPlayer.source(_:)` picks the file over the stream. `ensurePreload()` asks for the next song's file (`want`) and, while more than 30 s plus the crossfade remain, waits for it instead of opening a stream; once the next song is on disk it asks for the one after. A file that fails to play is discarded.
+  - **Never ask a player for something on the main thread that it answers on its own queue** (`currentTime()`, `loadedTimeRanges`, the private `outputContext`): that queue is busy for as long as the player waits for data from the server, and the whole bar freezes. `shareRoute` reads them on `routeQueue`. For the same reason only files get precise timing (`asset(_:)`): with it a FLAC stream is read to its end before the player answers. A streamed song is fetched as a file as well, and `seek` moves over to the file.
+  - `Watchdog` (Offline.swift) notes every main-thread hang over 1.5 s in `playback.log` and samples the app into `~/.touchbar-lyrics/hang.txt`. Read that file first when the bar freezes.
+  - Downloads give way to the player: `StreamPlayer.networkUse` (0 free, 1 only songs the player asked for, 2 nothing) goes to `Offline.yield`, which stops downloads with resume data and carries them on later.
   - `PlayLog` writes stalls, recoveries and failed items to `playback.log` (song names only).
 - `Sources/SeekTest.swift`: the `seektest` debug hook (see below).
 - `Sources/Visualizer.swift`: `AudioTap` (FFT into band levels) and `VisualizerView`. The audio source is:
@@ -93,6 +96,8 @@ The app has debug hooks: write a command to `~/.touchbar-lyrics/debug.cmd`, then
 | `settings <Section>` | Open a Settings section (`General`, `Appearance`, `Providers`, `Discord`). Playlists, including pins and editing, live in `library Playlists` |
 | `qstate` | Write the queue state |
 | `offline`, `offline test` / `offline untest` | Write what's on disk and being fetched (files, downloads, whether the current and next song are local). `test` downloads two songs further down the queue as a group named Test; `untest` removes it |
+| `offline stream` | Play everything from the server until the app restarts, as if no song were on disk (to test streaming) |
+| `qedit N` | N edits of Up Next, 0.5 s apart (remove the next song, move the fourth up), with how long each took. **Changes the queue**: use the test playlist |
 | `skiptime`, `skiptime cold` | Skip to the next song and write how long its audio took to start; `cold` drops the preloaded song first, for comparison. **Changes playback**, so mute first |
 | `seektest` | Seek accuracy self-test for the current song (about a minute, muted, on a separate player): compares the audio after each seek with a straight decode of the same file and writes how far it is from the time the player reports. Runs once as LyricsBar plays it (`StreamPlayer.asset`) and once with a plain `AVURLAsset` |
 | `ppos` | Write the built-in player's real position, wall time and `timeControlStatus` (to check lyric timing against `clock.json`) |

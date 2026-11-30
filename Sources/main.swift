@@ -515,7 +515,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         }
         let m = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.checkCrossfade(); self?.trackListening(); self?.ensurePreload(); self?.shareRoute()
-            if let self { Offline.shared.yield(self.streamStruggling) }
+            if let self { Offline.shared.yield(self.networkUse) }
         }
         RunLoop.main.add(m, forMode: .common)
         monitor = m
@@ -577,14 +577,35 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// follows queue edits, shuffle and repeat changes by itself.
     /// AirPlay is chosen per player (AirPlayMenu sets it on the current one): keep the second player, which the
     /// next song fades in on, on the same route. Not public API, so only if this macOS still has it.
+    /// Asked off the main thread: the player answers on its own queue, which is busy for seconds at a time while
+    /// it reads a song from the network (the bar froze for as long, most often right after a queue edit changed
+    /// the next song).
+    private let routeQueue = DispatchQueue(label: "lyricsbar.route", qos: .utility)
+    private var routeBusy = false
     private func shareRoute() {
+        guard !routeBusy else { return }
         let get = NSSelectorFromString("outputContext"), set = NSSelectorFromString("setOutputContext:")
-        guard cur.responds(to: get), other.responds(to: get), other.responds(to: set) else { return }
-        let a = cur.perform(get)?.takeUnretainedValue(), b = other.perform(get)?.takeUnretainedValue()
-        if a !== b { _ = other.perform(set, with: a) }
+        let from = cur, to = other
+        let can = from.responds(to: get) && to.responds(to: get) && to.responds(to: set)
+        routeBusy = true
+        routeQueue.async { [weak self] in
+            if can {
+                let a = from.perform(get)?.takeUnretainedValue(), b = to.perform(get)?.takeUnretainedValue()
+                if a !== b { _ = to.perform(set, with: a) }
+            }
+            var l: [ObjectIdentifier: (end: Double, duration: Double)] = [:]
+            for it in [from.currentItem, to.currentItem].compactMap({ $0 }) {
+                let end = it.loadedTimeRanges.map { $0.timeRangeValue.end.seconds }.filter(\.isFinite).max() ?? 0
+                let d = it.duration.seconds
+                l[ObjectIdentifier(it)] = (end, d.isFinite ? d : 0)
+            }
+            DispatchQueue.main.async { self?.loaded = l; self?.routeBusy = false }
+        }
     }
 
     private func ensurePreload() {
+        // a song that is streaming is fetched as a file as well: seeking is only exact in a file
+        if active, isPlaying, tracks.indices.contains(index), !isLocal(cur.currentItem) { Offline.shared.want(tracks[index].id) }
         guard active, isPlaying, fade == nil, let n = followingIndex, n != index, tracks.indices.contains(n),
               cur.currentItem?.isPlaybackLikelyToKeepUp == true          // the current song gets the network first
         else { if !active || fade != nil { forgetPreload() }; return }
@@ -616,7 +637,9 @@ final class StreamPlayer: NSObject, ObservableObject {
             }
         }
         other.volume = 1
+        Watchdog.crumb = "preparing the next song"
         other.replaceCurrentItem(with: item)
+        Watchdog.crumb = "prepared the next song"
         preloaded = (uid, item)
     }
 
@@ -657,12 +680,14 @@ final class StreamPlayer: NSObject, ObservableObject {
     var upcoming: [StreamTrack] { tracks.indices.contains(index + 1) ? Array(tracks[(index + 1)...]) : [] }
 
     func insertNext(_ t: [StreamTrack]) {
+        Watchdog.crumb = "queue edit"
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         guard active else { load(t); return }
         objectWillChange.send()
         tracks.insert(contentsOf: t, at: index + 1)
     }
     func append(_ t: [StreamTrack]) {
+        Watchdog.crumb = "queue edit"
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         guard active else { load(t); return }
         objectWillChange.send()
@@ -670,6 +695,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
     /// i = position within `upcoming`
     func removeUpcoming(_ i: Int) {
+        Watchdog.crumb = "queue edit"
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         let a = index + 1 + i
         guard tracks.indices.contains(a) else { return }
@@ -685,6 +711,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         tracks.insert(t, at: min(tracks.count, index + 1 + max(0, to)))
     }
     func moveUpcoming(fromOffsets: IndexSet, toOffset: Int) {
+        Watchdog.crumb = "queue edit"
         guard tracks.indices.contains(index) else { return }     // queue ended meanwhile
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         objectWillChange.send()
@@ -694,6 +721,7 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
     /// Reorder by identity, so edits stay correct even if the song changed meanwhile.
     func reorderUpcoming(_ uids: [UUID]) {
+        Watchdog.crumb = "queue edit"
         guard tracks.indices.contains(index) else { return }
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         let up = upcoming
@@ -707,6 +735,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         tracks = Array(tracks[...index]) + out
     }
     func remove(uid: UUID) {
+        Watchdog.crumb = "queue edit"
         defer { DispatchQueue.main.async { StreamPlayer.shared.save() } }
         guard let a = tracks.indices.first(where: { $0 > index && tracks[$0].uid == uid }) else { return }
         objectWillChange.send()
@@ -901,8 +930,12 @@ final class StreamPlayer: NSObject, ObservableObject {
     /// Precise timing: without it a seek lands by estimate and the audio can be seconds away from the time
     /// the player reports (measured on FLAC: -7 s … +2 s), so lyrics and the scrubber were off after seeking.
     /// The `seektest` debug hook measures this.
+    /// Only for files on this Mac. For precise timing the player reads a FLAC from start to end, and for a stream
+    /// that means waiting for the whole song to arrive while AVFoundation holds up the main thread: the bar froze
+    /// for 20 s and more, most often right after a queue edit made it open the next song. A song that is being
+    /// streamed is fetched as a file too, and a seek moves over to the file once it is here (`seek`).
     static func asset(_ url: URL) -> AVURLAsset {
-        AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: url.isFileURL])
     }
     /// The song's file on this Mac if there is one (downloaded, or fetched ahead), otherwise its stream.
     private func source(_ t: StreamTrack) -> URL {
@@ -912,10 +945,24 @@ final class StreamPlayer: NSObject, ObservableObject {
     }
     private func isLocal(_ it: AVPlayerItem?) -> Bool { ((it?.asset as? AVURLAsset)?.url.isFileURL) ?? false }
     var playingFromFile: Bool { isLocal(cur.currentItem) }
-    /// A stream is playing and not keeping up: downloads wait.
-    var streamStruggling: Bool {
-        guard isPlaying, let it = cur.currentItem, !isLocal(it) else { return false }
-        return !it.isPlaybackLikelyToKeepUp
+    /// How far the songs in the two players have loaded, read off the main thread (see `shareRoute`).
+    private var loaded: [ObjectIdentifier: (end: Double, duration: Double)] = [:]
+    private var netLevel = 0
+    /// What the player needs of the connection, for `Offline.yield`: 0 = nothing (files, paused, or minutes loaded
+    /// ahead), 1 = it is loading a stream but has a cushion, 2 = the stream that is playing has little loaded.
+    var networkUse: Int {
+        var use = 0
+        if active, isPlaying, let it = cur.currentItem, !isLocal(it) {
+            let l = loaded[ObjectIdentifier(it)]
+            let ahead = (l?.end ?? 0) - position
+            let full = l.map { $0.duration > 0 && $0.end >= $0.duration - 2 } ?? false
+            if full || ahead > 120 || (netLevel == 0 && ahead > 60) { use = 0 }
+            else if it.isPlaybackLikelyToKeepUp && ahead > 30 { use = 1 }
+            else { use = 2 }
+        }
+        if active, isPlaying, let p = preloaded, !isLocal(p.item), !p.item.isPlaybackLikelyToKeepUp { use = max(use, 1) }
+        netLevel = use
+        return use
     }
     private var stalledAt: Date?
     @objc func stalled(_ n: Notification) {
@@ -923,7 +970,7 @@ final class StreamPlayer: NSObject, ObservableObject {
         DispatchQueue.main.async {
             guard let item, item === self.cur.currentItem, self.tracks.indices.contains(self.index) else { return }
             self.stalledAt = Date()
-            let buffered = item.loadedTimeRanges.map { $0.timeRangeValue }.map { $0.start.seconds + $0.duration.seconds }.max() ?? 0
+            let buffered = self.loaded[ObjectIdentifier(item)]?.end ?? 0
             PlayLog.note(String(format: "stalled  %@  at %@  loaded to %@  (%@)", self.tracks[self.index].title,
                                 mmss(Int(self.position)), mmss(Int(buffered)), self.isLocal(item) ? "file" : "stream"))
         }
@@ -1115,6 +1162,12 @@ final class StreamPlayer: NSObject, ObservableObject {
         noteTime(s)
         if cur.currentItem == nil {              // a restored queue that hasn't been loaded yet: play() starts there
             resumeAt = s; updateInfo(); save(); return
+        }
+        // a stream lands by estimate: carry on from the song's file if it has arrived
+        if !isLocal(cur.currentItem), tracks.indices.contains(index), Offline.shared.has(tracks[index].id), fade == nil {
+            let playing = wantPlaying && !pausing
+            cur.replaceCurrentItem(with: makeItem(source(tracks[index])))
+            if playing { cur.play() }
         }
         // exact, so what plays matches the position the lyrics are timed to (clock.json, written by updateInfo)
         cur.seek(to: CMTime(seconds: s, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -3364,6 +3417,7 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
         URLCache.shared = URLCache(memoryCapacity: 48 << 20, diskCapacity: 0)
         URLCache.shared.removeAllCachedResponses()
         _ = Offline.shared                       // unfinished downloads carry on
+        Watchdog.start()
         signal(SIGPIPE, SIG_IGN)          // a helper that exits before reading stdin must not kill the app
         AudioOutput.watch()
         // Spotify Up Next edits that were waiting for a song's end when LyricsBar quit (once Now Playing is known)
@@ -3457,10 +3511,30 @@ final class App: NSObject, NSApplicationDelegate, NSTouchBarDelegate {
                                    let cur = sp.tracks.indices.contains(sp.index) ? sp.tracks[sp.index].id : ""
                                    let nxt = sp.tracks.indices.contains(sp.index + 1) ? sp.tracks[sp.index + 1].id : ""
                                    // "offline test" = download the 5th and 6th song from here as a group; "offline untest" removes it
-                                   if c.contains("untest") { Offline.shared.debugTest(nil) }
+                                   if c.contains("stream") { Offline.shared.debugStream = true }
+                                   else if c.contains("untest") { Offline.shared.debugTest(nil) }
                                    else if c.contains("test") { Offline.shared.debugTest(sp.tracks.dropFirst(sp.index + 5).prefix(2).map(\.id)) }
                                    try? "\(Offline.shared.debugState)\ncurrent on disk: \(Offline.shared.has(cur))  next on disk: \(Offline.shared.has(nxt))  playing from: \(sp.playingFromFile ? "file" : "stream")"
                                        .write(toFile: home + "/debug.out", atomically: true, encoding: .utf8)
+                                   return
+                               }
+                               if c.hasPrefix("qedit") {         // qedit [N] = N edits of Up Next (remove the next song / move the fourth up), 0.5 s apart
+                                   let n = Int(c.dropFirst(5).trimmingCharacters(in: .whitespaces)) ?? 1
+                                   var log: [String] = []
+                                   for k in 0..<n {
+                                       DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(k)) {
+                                           let sp = StreamPlayer.shared, up = sp.upcoming, t0 = Date()
+                                           guard up.count > 4 else { return }
+                                           if k % 2 == 0 { sp.remove(uid: up[0].uid) }
+                                           else { var ids = up.map(\.uid); ids.insert(ids.remove(at: 3), at: 0); sp.reorderUpcoming(ids) }
+                                           log.append(String(format: "%@ %.0f ms", k % 2 == 0 ? "remove" : "move", Date().timeIntervalSince(t0) * 1000))
+                                       }
+                                   }
+                                   let t0 = Date()
+                                   DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(n) + 2) {
+                                       try? (log.joined(separator: "\n") + String(format: "\nall done after %.1f s (expected %.1f)", Date().timeIntervalSince(t0), 0.5 * Double(n) + 2))
+                                           .write(toFile: home + "/debug.out", atomically: true, encoding: .utf8)
+                                   }
                                    return
                                }
                                if c.hasPrefix("qstate") {

@@ -104,6 +104,46 @@ enum PlayLog {
     }
 }
 
+/// Notices when the main thread stops answering (the bar and the windows look frozen). Each time, playback.log gets
+/// how long it lasted and what the app last started, and `hang.txt` gets where the main thread was waiting.
+enum Watchdog {
+    /// What the main thread last started (main thread only).
+    static var crumb = "" { didSet { lock.lock(); shown = crumb; lock.unlock() } }
+    private static let lock = NSLock()
+    private static var shown = "", beat = Date()
+    static func start() {
+        let t = Timer(timeInterval: 0.25, repeats: true) { _ in lock.lock(); beat = Date(); lock.unlock() }
+        RunLoop.main.add(t, forMode: .common)
+        let th = Thread {
+            var last = Date(), stuck: Date?, sampled = Date.distantPast
+            while true {
+                Thread.sleep(forTimeInterval: 0.5)
+                let now = Date()
+                lock.lock(); let b = beat, c = shown; lock.unlock()
+                // the Mac slept (this thread stopped too): not a hang
+                if now.timeIntervalSince(last) > 2 { last = now; stuck = nil; lock.lock(); beat = now; lock.unlock(); continue }
+                last = now
+                let quiet = now.timeIntervalSince(b)
+                if stuck == nil, quiet > 1.5 {
+                    stuck = b
+                    if now.timeIntervalSince(sampled) > 300 {
+                        sampled = now
+                        let p = Process()
+                        p.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
+                        p.arguments = ["\(ProcessInfo.processInfo.processIdentifier)", "2", "-file", home + "/hang.txt"]
+                        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                        try? p.run()
+                    }
+                } else if let s = stuck, quiet < 1 {
+                    stuck = nil
+                    PlayLog.note(String(format: "the bar didn't respond for %.1f s (after: %@)", b.timeIntervalSince(s), c.isEmpty ? "-" : c))
+                }
+            }
+        }
+        th.name = "watchdog"; th.qualityOfService = .utility; th.start()
+    }
+}
+
 // MARK: - Songs
 
 /// Songs on disk. A song that belongs to a downloaded playlist, album or Liked Songs stays until that download is
@@ -132,11 +172,14 @@ final class Offline: ObservableObject {
     private var queue: [String] = []                              // song ids waiting; the first one is next
     private var running: [String: URLSessionDownloadTask] = [:]
     private var failed: [String: Date] = [:]
+    private var wanted: [String: Date] = [:]                      // asked for by the player (the next songs), and when
+    private var held = Set<String>()                              // stopped to leave the connection to the player
+    private var resume: [String: Data] = [:]                      // where a stopped download carries on from
     private var timer: Timer?
     private lazy var session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil
-        c.httpMaximumConnectionsPerHost = 2
+        c.httpMaximumConnectionsPerHost = 4
         c.timeoutIntervalForRequest = 30
         c.timeoutIntervalForResource = 1800
         return URLSession(configuration: c)
@@ -166,7 +209,9 @@ final class Offline: ObservableObject {
     // MARK: reading
 
     func has(_ id: String) -> Bool { files[id] != nil }
-    func localURL(_ id: String) -> URL? { files[id].map { URL(fileURLWithPath: Self.dir + "/" + $0.file) } }
+    /// Debug (`offline stream`): play everything from the server until the app restarts, as if no file were here.
+    var debugStream = false
+    func localURL(_ id: String) -> URL? { debugStream ? nil : files[id].map { URL(fileURLWithPath: Self.dir + "/" + $0.file) } }
     /// The file is being played: it counts as recently used.
     func touch(_ id: String) {
         guard files[id] != nil else { return }
@@ -219,13 +264,9 @@ final class Offline: ObservableObject {
     func want(_ id: String) -> Bool {
         guard files[id] == nil, cfg.songCacheMB > 0 || pinned.contains(id) else { return false }
         if let f = failed[id], Date().timeIntervalSince(f) < 120 { return false }
-        if running[id] != nil { return true }
-        if queue.first != id {
-            queue.removeAll { $0 == id }
-            queue.insert(id, at: 0)
-        }
-        pump()
-        return running[id] != nil
+        wanted[id] = Date()
+        if running[id] == nil { pump() }
+        return true
     }
 
     /// A file that wouldn't play.
@@ -252,26 +293,44 @@ final class Offline: ObservableObject {
         regroup()
     }
 
-    /// No new download starts while a stream that is playing can't keep up (`pump`); they carry on once it can.
-    /// (Ones already running are left alone: a suspended transfer came back as a network error.)
-    private var yielding = false
-    func yield(_ on: Bool) {
-        guard on != yielding else { return }
-        yielding = on
-        if !on { pump() }
+    /// The player comes first: a song that is streaming while two downloads run gets too little of a slow
+    /// connection, the music cuts out, and the bar freezes with it (AVFoundation waits for the song's data on the
+    /// main thread). `level` is `StreamPlayer.networkUse`: 0 = downloads may run, 1 = only the songs the player
+    /// asked for, 2 = nothing. A download that has to stop carries on later from where it was.
+    private var level = 0
+    func yield(_ l: Int) {
+        guard l != level else { return }
+        level = l
+        for id in Array(running.keys) where !allowed(id) { hold(id) }
+        pump()
+    }
+    private func isWanted(_ id: String) -> Bool { wanted[id].map { Date().timeIntervalSince($0) < 30 } ?? false }
+    private func allowed(_ id: String) -> Bool { level == 0 || (level == 1 && isWanted(id)) }
+    private func hold(_ id: String) {
+        guard let t = running[id], held.insert(id).inserted else { return }
+        t.cancel { [weak self] d in
+            DispatchQueue.main.async {
+                guard let self, let d else { return }
+                if self.resume.count > 6 { self.resume.removeAll() }
+                self.resume[id] = d
+            }
+        }
     }
     /// Debug (`offline test` / `offline untest`): a download named Test of the given songs, and its removal.
     func debugTest(_ ids: [String]?) {
         if let ids { download(kind: "album", key: "debug-test", name: "Test", songs: ids) } else { remove(kind: "album", key: "debug-test") }
     }
     var debugState: String {
-        "files=\(files.count) downloaded=\(byteText(downloadedBytes)) ahead=\(byteText(cachedBytes)) queue=\(queue.count) running=\(running.count) yielding=\(yielding) failed=\(failed.count)\n"
+        "files=\(files.count) downloaded=\(byteText(downloadedBytes)) ahead=\(byteText(cachedBytes)) queue=\(queue.count) running=\(running.count) level=\(level) held=\(held.count) failed=\(failed.count)\n"
             + groups.map { "\($0.kind) \($0.name): \(status($0.kind, $0.key))" }.joined(separator: "\n")
     }
 
     private func pump() {
-        // music that is being streamed and struggling gets the connection to itself
-        if StreamPlayer.shared.streamStruggling { return }
+        wanted = wanted.filter { Date().timeIntervalSince($0.value) < 30 }
+        guard level < 2 else { return }
+        // what the player is waiting for doesn't queue behind the downloads
+        for id in wanted.keys where files[id] == nil && running[id] == nil && !held.contains(id) { start(id) }
+        guard level == 0 else { return }
         while running.count < 2, !queue.isEmpty {
             let id = queue.removeFirst()
             if files[id] != nil || running[id] != nil { continue }
@@ -284,7 +343,7 @@ final class Offline: ObservableObject {
         var req = URLRequest(url: u)
         req.setValue(Subsonic.userAgent, forHTTPHeaderField: "User-Agent")
         let part = Self.dir + "/" + md5Name(id) + ".part"
-        let task = session.downloadTask(with: req) { [weak self] tmp, resp, err in
+        let done: @Sendable (URL?, URLResponse?, Error?) -> Void = { [weak self] tmp, resp, err in
             // the temporary file is gone when this returns: move it now
             var ok = false
             if let tmp {
@@ -295,6 +354,8 @@ final class Offline: ObservableObject {
             let code = (err as NSError?)?.code
             DispatchQueue.main.async { self?.finished(id, part: ok ? part : nil, resp, code) }
         }
+        let task = resume.removeValue(forKey: id).map { session.downloadTask(withResumeData: $0, completionHandler: done) }
+            ?? session.downloadTask(with: req, completionHandler: done)
         running[id] = task
         began[id] = Date()
         task.resume()
@@ -312,12 +373,19 @@ final class Offline: ObservableObject {
         running[id] = nil
         let took = began.removeValue(forKey: id).map { Date().timeIntervalSince($0) } ?? 0
         objectWillChange.send()
-        defer { pump() }
         let fm = FileManager.default
+        if held.remove(id) != nil {
+            // stopped for the player, not a failure: back to the front of the line
+            if let part { try? fm.removeItem(atPath: part) }
+            if pinned.contains(id), !queue.contains(id) { queue.insert(id, at: 0) }
+            pump()
+            return
+        }
+        defer { pump() }
         let size = part.flatMap { ((try? fm.attributesOfItem(atPath: $0))?[.size] as? NSNumber)?.intValue } ?? 0
         let mime = (resp?.mimeType ?? "").lowercased()
         // the server reports problems (no such song, login refused) as a small document with HTTP 200
-        let good = part != nil && (resp as? HTTPURLResponse)?.statusCode == 200 && size > 2000
+        let good = part != nil && [200, 206].contains((resp as? HTTPURLResponse)?.statusCode ?? 0) && size > 2000
             && !mime.contains("json") && !mime.contains("xml") && !mime.contains("html")
         guard good, let part else {
             if let part { try? fm.removeItem(atPath: part) }
